@@ -1,23 +1,16 @@
-# Meia Noite Synth (VST3)
+# Meia Noite Synth v2 (VST3)
 
-Sintetizador simples da Meia Noite Produções: 8 vozes, onda Seno/Serra/Quadrada, Attack, Release, Filtro e Volume.
+Sintetizador da Meia Noite Produções.
 
-## Gerar o .vst3 para Windows (grátis, sem instalar nada)
+## Recursos
 
-1. Entre em https://github.com e crie uma conta, se ainda não tiver.
-2. Clique em **+ > New repository**. Nome: `meia-noite-synth`. Marque **Public**. Clique em **Create repository**.
-3. Na página do repositório, clique em **uploading an existing file**.
-4. Arraste **todo o conteúdo desta pasta** (incluindo a pasta `.github`) e clique em **Commit changes**.
-5. Abra a aba **Actions**. A compilação começa sozinha e leva de 5 a 10 minutos.
-6. Quando aparecer o ✅ verde, clique na execução e, embaixo, em **MeiaNoiteSynth-VST3-Windows** para baixar o zip.
+- **2 osciladores** (Seno, Serra, Quadrada, Triângulo), com anti-aliasing PolyBLEP. O oscilador 2 tem oitava (-1/0/+1), detune (até 50 cents) e mix.
+- **Sub-oscilador** (seno uma oitava abaixo).
+- **Filtro passa-baixa** por voz, com corte, ressonância e envelope.
+- **Envelope ADSR** completo, com gráfico.
+- **Efeitos:** chorus e reverb.
+- **16 vozes**, pitch bend de ±2 semitons e resposta a velocity.
+- **7 presets:** Init, Pad da Madrugada, Baixo Funk, Pluck, Lead Brilhante, Keys Suaves e Sub 808.
+- Limitador de segurança transparente em -0,3 dBFS.
 
-## Instalar
-
-1. Extraia o zip. Dentro dele está a pasta `Meia Noite Synth.vst3`.
-2. Copie essa pasta inteira para `C:\Program Files\Common Files\VST3`.
-3. Na DAW, reescaneie os plugins. Ele aparece como instrumento, em "Meia Noite Producoes".
-
-## Observações
-
-- Este projeto usa o JUCE com licença AGPLv3, por isso o repositório precisa ser público. Para vender o plugin ou fechar o código, é preciso uma licença paga do JUCE.
-- O plugin já inclui o runtime do Visual C++, então não precisa instalar nada extra no PC.
+Abre projetos salvos na v1. Fontes: Bebas Neue e Inter (SIL OFL). Código sob AGPLv3 (JUCE na licença gratuita).

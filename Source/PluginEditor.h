@@ -1,8 +1,10 @@
 #pragma once
 #include <JuceHeader.h>
 #include "PluginProcessor.h"
+#include "../MNKit/MNKit.h"
 
-class MeiaNoiteSynthEditor : public juce::AudioProcessorEditor
+class MeiaNoiteSynthEditor : public juce::AudioProcessorEditor,
+                             private juce::Timer
 {
 public:
     explicit MeiaNoiteSynthEditor (MeiaNoiteSynthProcessor&);
@@ -12,21 +14,40 @@ public:
     void resized() override;
 
 private:
-    using SliderAttachment = juce::AudioProcessorValueTreeState::SliderAttachment;
-    using ComboAttachment  = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
+    void timerCallback() override;
 
-    void setupKnob (juce::Slider& s, juce::Label& l, const juce::String& text);
+    struct Knob
+    {
+        juce::Slider slider;
+        juce::String caption;
+        std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> att;
+        juce::Rectangle<int> capArea;
+    };
+    struct Combo
+    {
+        juce::ComboBox box;
+        juce::String caption;
+        std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> att;
+        juce::Rectangle<int> capArea;
+    };
+
+    Knob& addKnob (const juce::String& id, const juce::String& caption);
+    Combo& addCombo (const juce::String& id, const juce::String& caption);
+    void layoutKnobs (juce::Rectangle<int> area, std::initializer_list<Knob*> knobs, int size);
+    void drawSection (juce::Graphics& g, juce::Rectangle<int> r, const juce::String& title);
+    void drawEnvelope (juce::Graphics& g, juce::Rectangle<int> r);
 
     MeiaNoiteSynthProcessor& processor;
-    juce::LookAndFeel_V4 lnf;
+    mn::LookAndFeel lnf;
 
-    juce::ComboBox waveBox;
-    juce::Label waveLabel;
-    juce::Slider attack, release, cutoff, volume;
-    juce::Label attackLabel, releaseLabel, cutoffLabel, volumeLabel;
+    juce::OwnedArray<Knob> knobs;
+    juce::OwnedArray<Combo> combos;
+    Knob *detune{}, *mix2{}, *sub{}, *cutoff{}, *reso{}, *fenv{}, *attack{}, *decay{}, *sustain{}, *release{}, *chorusK{}, *reverbK{}, *volume{};
+    Combo *wave1{}, *wave2{}, *oct2{};
+    juce::ComboBox presetBox;
 
-    std::unique_ptr<ComboAttachment> waveAtt;
-    std::unique_ptr<SliderAttachment> attackAtt, releaseAtt, cutoffAtt, volumeAtt;
+    juce::Rectangle<int> oscPanel, filterPanel, envPanel, fxPanel, envGraph;
+    int shownPreset = -1;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MeiaNoiteSynthEditor)
 };

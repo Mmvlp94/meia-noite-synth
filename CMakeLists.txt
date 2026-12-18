@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MeiaNoiteSynth VERSION 1.0.0)
+project(MeiaNoiteSynth VERSION 2.0.0)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -18,6 +18,14 @@ else()
         GIT_SHALLOW TRUE)
     FetchContent_MakeAvailable(JUCE)
 endif()
+
+juce_add_binary_data(MNKitData
+    NAMESPACE MNKitBinary
+    HEADER_NAME MNKitBinary.h
+    SOURCES
+        MNKit/Fonts/BebasNeue-Regular.ttf
+        MNKit/Fonts/Inter-Regular.ttf
+        MNKit/Fonts/Inter-SemiBold.ttf)
 
 juce_add_plugin(MeiaNoiteSynth
     COMPANY_NAME "Meia Noite Producoes"
@@ -46,8 +54,13 @@ target_compile_definitions(MeiaNoiteSynth PUBLIC
     JUCE_VST3_CAN_REPLACE_VST2=0
     JUCE_DISPLAY_SPLASH_SCREEN=0)
 
+if(MSVC)
+    target_compile_options(MeiaNoiteSynth PRIVATE /utf-8)
+endif()
+
 target_link_libraries(MeiaNoiteSynth
     PRIVATE
+        MNKitData
         juce::juce_audio_utils
         juce::juce_dsp
     PUBLIC

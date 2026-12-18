@@ -2,7 +2,6 @@
 #include "PluginEditor.h"
 
 //==============================================================================
-// Som e voz do sintetizador
 struct MNSound : public juce::SynthesiserSound
 {
     bool appliesToNote (int) override    { return true; }
@@ -12,61 +11,88 @@ struct MNSound : public juce::SynthesiserSound
 class MNVoice : public juce::SynthesiserVoice
 {
 public:
-    void setParams (int newWave, float attack, float release)
+    void prepare (double sr)
     {
-        wave = newWave;
-        adsrParams.attack  = attack;
-        adsrParams.decay   = 0.2f;
-        adsrParams.sustain = 0.8f;
-        adsrParams.release = release;
-        adsr.setParameters (adsrParams);
+        filter.prepare ({ sr, 512, 1 });
+        filter.setType (juce::dsp::StateVariableTPTFilterType::lowpass);
+        filter.reset();
+        ampEnv.setSampleRate (sr);
+        filtEnv.setSampleRate (sr);
     }
 
-    bool canPlaySound (juce::SynthesiserSound* s) override
+    void setParams (const VoiceParams& vp)
     {
-        return dynamic_cast<MNSound*> (s) != nullptr;
+        p = vp;
+        juce::ADSR::Parameters a { p.attack, p.decay, p.sustain, p.release };
+        ampEnv.setParameters (a);
+        // envelope do filtro: mesmo ataque/decay, sustain menor (da o "pluck")
+        filtEnv.setParameters ({ p.attack, p.decay, p.sustain * 0.5f, p.release });
+        filter.setResonance (p.reso);
+        updateIncrements();
     }
 
-    void startNote (int midiNote, float velocity, juce::SynthesiserSound*, int) override
+    bool canPlaySound (juce::SynthesiserSound* s) override { return dynamic_cast<MNSound*> (s) != nullptr; }
+
+    void startNote (int midiNote, float velocity, juce::SynthesiserSound*, int pitchWheel) override
     {
-        const auto sr = getSampleRate();
-        increment = juce::MidiMessage::getMidiNoteInHertz (midiNote) / (sr > 0 ? sr : 44100.0);
-        phase = 0.0;
-        level = 0.15f + 0.25f * velocity;
-        adsr.setSampleRate (sr > 0 ? sr : 44100.0);
-        adsr.noteOn();
+        note = midiNote;
+        bend = ((float) pitchWheel - 8192.0f) / 8192.0f * 2.0f;
+        level = 0.06f + 0.10f * velocity; // headroom: acorde de 5 notas fica abaixo do limitador
+        ph1 = 0.0; ph2 = 0.25; phSub = 0.0;
+        updateIncrements();
+        filter.reset();
+        ampEnv.reset(); filtEnv.reset();
+        ampEnv.noteOn(); filtEnv.noteOn();
+        counter = 0;
     }
 
     void stopNote (float, bool allowTailOff) override
     {
-        if (allowTailOff)
-        {
-            adsr.noteOff();
-        }
-        else
-        {
-            adsr.reset();
-            clearCurrentNote();
-        }
+        if (allowTailOff) { ampEnv.noteOff(); filtEnv.noteOff(); }
+        else { ampEnv.reset(); filtEnv.reset(); clearCurrentNote(); }
     }
 
-    using SynthesiserVoice::renderNextBlock;
-    void pitchWheelMoved (int) override {}
+    void pitchWheelMoved (int value) override
+    {
+        bend = ((float) value - 8192.0f) / 8192.0f * 2.0f;
+        updateIncrements();
+    }
+
     void controllerMoved (int, int) override {}
 
+    using SynthesiserVoice::renderNextBlock;
     void renderNextBlock (juce::AudioBuffer<float>& out, int start, int num) override
     {
-        if (! isVoiceActive())
-            return;
+        if (! isVoiceActive()) return;
 
         for (int i = 0; i < num; ++i)
         {
-            const float s = nextSample() * level * adsr.getNextSample();
+            // atualiza o corte do filtro a cada 16 amostras
+            if ((counter++ & 15) == 0)
+            {
+                const float env = filtEnv.getNextSample();
+                const float fc = juce::jlimit (20.0f, 20000.0f, p.cutoff * std::exp2 (p.fenv * 5.0f * env));
+                filter.setCutoffFrequency (juce::jmin (fc, (float) getSampleRate() * 0.45f));
+            }
+            else
+            {
+                filtEnv.getNextSample();
+            }
+
+            const float o1 = osc (p.wave1, ph1, inc1);
+            const float o2 = osc (p.wave2, ph2, inc2);
+            const float sb = std::sin (juce::MathConstants<float>::twoPi * (float) phSub);
+            float x = (1.0f - p.mix2) * o1 + p.mix2 * o2 + p.sub * sb;
+
+            advance (ph1, inc1); advance (ph2, inc2); advance (phSub, incSub);
+
+            x = filter.processSample (0, x);
+            const float s = x * level * ampEnv.getNextSample();
 
             for (int ch = 0; ch < out.getNumChannels(); ++ch)
                 out.addSample (ch, start + i, s);
 
-            if (! adsr.isActive())
+            if (! ampEnv.isActive())
             {
                 clearCurrentNote();
                 break;
@@ -75,7 +101,8 @@ public:
     }
 
 private:
-    // PolyBLEP: suaviza as quinas da onda para reduzir chiado digital (aliasing)
+    static void advance (double& ph, double inc) { ph += inc; if (ph >= 1.0) ph -= 1.0; }
+
     static double polyBlep (double t, double dt)
     {
         if (t < dt)       { t /= dt; return t + t - t * t - 1.0; }
@@ -83,56 +110,76 @@ private:
         return 0.0;
     }
 
-    float nextSample()
+    static float osc (int wave, double ph, double inc)
     {
-        double v = 0.0;
-
         switch (wave)
         {
-            case 0: // Seno
-                v = std::sin (juce::MathConstants<double>::twoPi * phase);
-                break;
-            case 1: // Serra
-                v = 2.0 * phase - 1.0;
-                v -= polyBlep (phase, increment);
-                break;
-            default: // Quadrada
+            case 0: return std::sin ((float) (juce::MathConstants<double>::twoPi * ph));
+            case 1: return (float) (2.0 * ph - 1.0 - polyBlep (ph, inc));
+            case 2:
             {
-                v = phase < 0.5 ? 1.0 : -1.0;
-                v += polyBlep (phase, increment);
-                double p2 = phase + 0.5;
-                if (p2 >= 1.0) p2 -= 1.0;
-                v -= polyBlep (p2, increment);
-                break;
+                double v = ph < 0.5 ? 1.0 : -1.0;
+                v += polyBlep (ph, inc);
+                double p2 = ph + 0.5; if (p2 >= 1.0) p2 -= 1.0;
+                v -= polyBlep (p2, inc);
+                return (float) (v * 0.8);
             }
+            default: return (float) (1.0 - 4.0 * std::abs (ph - 0.5)) ; // triangulo
         }
-
-        phase += increment;
-        if (phase >= 1.0) phase -= 1.0;
-        return (float) v;
     }
 
-    juce::ADSR adsr;
-    juce::ADSR::Parameters adsrParams;
-    double phase = 0.0, increment = 0.0;
-    float level = 0.0f;
-    int wave = 1;
+    void updateIncrements()
+    {
+        const double sr = getSampleRate() > 0 ? getSampleRate() : 44100.0;
+        const double f = juce::MidiMessage::getMidiNoteInHertz (note) * std::exp2 (bend / 12.0);
+        inc1 = f / sr;
+        inc2 = f * std::exp2 ((double) p.oct2 + (double) p.detune2 / 1200.0) / sr;
+        incSub = 0.5 * f / sr;
+    }
+
+    VoiceParams p;
+    juce::dsp::StateVariableTPTFilter<float> filter;
+    juce::ADSR ampEnv, filtEnv;
+    double ph1 = 0, ph2 = 0, phSub = 0, inc1 = 0, inc2 = 0, incSub = 0;
+    float level = 0, bend = 0;
+    int note = 60;
+    juce::uint32 counter = 0;
 };
 
 //==============================================================================
+static const juce::StringArray& waveNames()
+{
+    static juce::StringArray names { "Seno", "Serra", "Quadrada", juce::String (juce::CharPointer_UTF8 ("Tri\xc3\xa2ngulo")) };
+    return names;
+}
+
+const std::vector<Preset>& MeiaNoiteSynthProcessor::getPresets()
+{
+    static const std::vector<Preset> presets =
+    {
+        { "Init Meia Noite", {} },
+        { "Pad da Madrugada", { {"wave",1},{"wave2",1},{"oct2",1},{"detune2",18},{"mix2",0.5f},{"sub",0},{"cutoff",2200},{"reso",0.1f},{"fenv",0.15f},
+                                {"attack",0.9f},{"decay",1.0f},{"sustain",0.8f},{"release",2.2f},{"chorus",0.6f},{"reverb",0.5f},{"volume",0.6f} } },
+        { "Baixo Funk",       { {"wave",2},{"wave2",1},{"oct2",0},{"detune2",4},{"mix2",0.35f},{"sub",0.7f},{"cutoff",600},{"reso",0.35f},{"fenv",0.55f},
+                                {"attack",0.002f},{"decay",0.25f},{"sustain",0.5f},{"release",0.12f},{"chorus",0},{"reverb",0},{"volume",0.75f} } },
+        { "Pluck",            { {"wave",1},{"wave2",2},{"oct2",2},{"detune2",6},{"mix2",0.3f},{"sub",0},{"cutoff",900},{"reso",0.3f},{"fenv",0.7f},
+                                {"attack",0.001f},{"decay",0.35f},{"sustain",0},{"release",0.3f},{"chorus",0.3f},{"reverb",0.35f},{"volume",0.7f} } },
+        { "Lead Brilhante",   { {"wave",1},{"wave2",1},{"oct2",1},{"detune2",25},{"mix2",0.5f},{"sub",0.2f},{"cutoff",5000},{"reso",0.25f},{"fenv",0.2f},
+                                {"attack",0.01f},{"decay",0.2f},{"sustain",0.9f},{"release",0.25f},{"chorus",0.2f},{"reverb",0.2f},{"volume",0.65f} } },
+        { "Keys Suaves",      { {"wave",3},{"wave2",0},{"oct2",2},{"detune2",3},{"mix2",0.3f},{"sub",0.15f},{"cutoff",3000},{"reso",0.05f},{"fenv",0.3f},
+                                {"attack",0.003f},{"decay",0.8f},{"sustain",0.35f},{"release",0.6f},{"chorus",0.35f},{"reverb",0.3f},{"volume",0.7f} } },
+        { "Sub 808",          { {"wave",0},{"wave2",0},{"oct2",1},{"detune2",0},{"mix2",0},{"sub",0.5f},{"cutoff",18000},{"reso",0},{"fenv",0},
+                                {"attack",0.001f},{"decay",1.2f},{"sustain",0.6f},{"release",0.4f},{"chorus",0},{"reverb",0},{"volume",0.8f} } },
+    };
+    return presets;
+}
+
 MeiaNoiteSynthProcessor::MeiaNoiteSynthProcessor()
     : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       params (*this, nullptr, "PARAMS", createLayout())
 {
-    waveParam    = params.getRawParameterValue ("wave");
-    attackParam  = params.getRawParameterValue ("attack");
-    releaseParam = params.getRawParameterValue ("release");
-    cutoffParam  = params.getRawParameterValue ("cutoff");
-    volumeParam  = params.getRawParameterValue ("volume");
-
-    for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < 16; ++i)
         synth.addVoice (new MNVoice());
-
     synth.addSound (new MNSound());
 }
 
@@ -141,44 +188,85 @@ juce::AudioProcessorValueTreeState::ParameterLayout MeiaNoiteSynthProcessor::cre
     using namespace juce;
     std::vector<std::unique_ptr<RangedAudioParameter>> p;
 
-    p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "wave", 1 }, "Onda",
-                                                         StringArray { "Seno", "Serra", "Quadrada" }, 1));
+    auto ms = AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int)
+        { return v < 0.9995f ? String (roundToInt (v * 1000.0f)) + " ms" : String (v, 2) + " s"; });
+    auto pct = AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int)
+        { return String (roundToInt (v * 100.0f)) + "%"; });
+    auto hz = AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int)
+        { return v < 1000.0f ? String (roundToInt (v)) + " Hz" : String (v / 1000.0f, 1) + " kHz"; });
+    auto cents = AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int)
+        { return String (roundToInt (v)) + " ct"; });
 
-    NormalisableRange<float> attackRange (0.001f, 2.0f);
-    attackRange.setSkewForCentre (0.2f);
-    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "attack", 1 }, "Attack", attackRange, 0.01f,
-                                                        AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int) { return v < 1.0f ? String (juce::roundToInt (v * 1000.0f)) + " ms" : String (v, 2) + " s"; })));
+    auto range = [] (float lo, float hi, float centre) { NormalisableRange<float> r (lo, hi); r.setSkewForCentre (centre); return r; };
 
-    NormalisableRange<float> releaseRange (0.01f, 4.0f);
-    releaseRange.setSkewForCentre (0.5f);
-    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "release", 1 }, "Release", releaseRange, 0.4f,
-                                                        AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int) { return v < 1.0f ? String (juce::roundToInt (v * 1000.0f)) + " ms" : String (v, 2) + " s"; })));
+    // IDs antigos mantidos (wave, attack, release, cutoff, volume) para abrir projetos da v1
+    p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "wave", 1 }, "Onda 1", waveNames(), 1));
+    p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "wave2", 2 }, "Onda 2", waveNames(), 1));
+    p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "oct2", 2 }, "Oitava 2", StringArray { "-1", "0", "+1" }, 1));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "detune2", 2 }, "Detune", NormalisableRange<float> (0.0f, 50.0f), 12.0f, cents));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "mix2", 2 }, "Mix Osc 2", NormalisableRange<float> (0.0f, 1.0f), 0.5f, pct));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "sub", 2 }, "Sub", NormalisableRange<float> (0.0f, 1.0f), 0.0f, pct));
 
-    NormalisableRange<float> cutoffRange (80.0f, 18000.0f);
-    cutoffRange.setSkewForCentre (1200.0f);
-    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "cutoff", 1 }, "Filtro", cutoffRange, 6000.0f,
-                                                        AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int) { return v < 1000.0f ? String (juce::roundToInt (v)) + " Hz" : String (v / 1000.0f, 1) + " kHz"; })));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "cutoff", 1 }, "Filtro", range (40.0f, 18000.0f, 1200.0f), 6000.0f, hz));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "reso", 2 }, "Ressonancia", NormalisableRange<float> (0.0f, 1.0f), 0.15f, pct));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "fenv", 2 }, "Envelope do filtro", NormalisableRange<float> (0.0f, 1.0f), 0.3f, pct));
 
-    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "volume", 1 }, "Volume",
-                                                        NormalisableRange<float> (0.0f, 1.0f), 0.7f,
-                                                        AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int) { return String (juce::roundToInt (v * 100.0f)) + " %"; })));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "attack", 1 }, "Attack", range (0.001f, 3.0f, 0.2f), 0.01f, ms));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "decay", 2 }, "Decay", range (0.005f, 3.0f, 0.4f), 0.3f, ms));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "sustain", 2 }, "Sustain", NormalisableRange<float> (0.0f, 1.0f), 0.8f, pct));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "release", 1 }, "Release", range (0.01f, 5.0f, 0.6f), 0.4f, ms));
+
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "chorus", 2 }, "Chorus", NormalisableRange<float> (0.0f, 1.0f), 0.25f, pct));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "reverb", 2 }, "Reverb", NormalisableRange<float> (0.0f, 1.0f), 0.2f, pct));
+    p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "volume", 1 }, "Volume", NormalisableRange<float> (0.0f, 1.0f), 0.7f, pct));
 
     return { p.begin(), p.end() };
+}
+
+int MeiaNoiteSynthProcessor::getNumPrograms() { return (int) getPresets().size(); }
+
+const juce::String MeiaNoiteSynthProcessor::getProgramName (int index)
+{
+    return juce::isPositiveAndBelow (index, (int) getPresets().size()) ? juce::String (getPresets()[(size_t) index].name) : juce::String();
+}
+
+void MeiaNoiteSynthProcessor::setCurrentProgram (int index)
+{
+    if (! juce::isPositiveAndBelow (index, (int) getPresets().size())) return;
+    currentPreset = index;
+
+    // volta tudo ao padrao e aplica os valores do preset
+    for (auto* param : getParameters())
+        if (auto* rp = dynamic_cast<juce::RangedAudioParameter*> (param))
+            rp->setValueNotifyingHost (rp->getDefaultValue());
+
+    for (auto& [id, value] : getPresets()[(size_t) index].values)
+        if (auto* rp = params.getParameter (id))
+            rp->setValueNotifyingHost (rp->convertTo0to1 (value));
 }
 
 void MeiaNoiteSynthProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     synth.setCurrentPlaybackSampleRate (sampleRate);
+    for (int i = 0; i < synth.getNumVoices(); ++i)
+        if (auto* v = dynamic_cast<MNVoice*> (synth.getVoice (i)))
+            v->prepare (sampleRate);
 
-    juce::dsp::ProcessSpec spec { sampleRate, (juce::uint32) samplesPerBlock,
-                                  (juce::uint32) juce::jmax (1, getTotalNumOutputChannels()) };
-    filter.prepare (spec);
-    filter.setType (juce::dsp::StateVariableTPTFilterType::lowpass);
-    filter.setResonance (0.8f);
-    filter.reset();
+    juce::dsp::ProcessSpec spec { sampleRate, (juce::uint32) samplesPerBlock, 2 };
+    chorus.prepare (spec);
+    chorus.setRate (0.6f);
+    chorus.setDepth (0.22f);
+    chorus.setCentreDelay (8.0f);
+    chorus.setFeedback (0.0f);
+    chorus.reset();
+
+    reverb.prepare (spec);
+    reverb.reset();
 
     gainSmoothed.reset (sampleRate, 0.02);
-    gainSmoothed.setCurrentAndTargetValue (volumeParam->load());
+    gainSmoothed.setCurrentAndTargetValue (p ("volume"));
+    limEnv = 1.0f;
+    limRelease = (float) std::exp (-1.0 / (0.08 * sampleRate));
 }
 
 bool MeiaNoiteSynthProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -191,27 +279,66 @@ void MeiaNoiteSynthProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
 {
     juce::ScopedNoDenormals noDenormals;
     buffer.clear();
+    const int n = buffer.getNumSamples();
 
-    const int wave = (int) waveParam->load();
-    const float attack = attackParam->load();
-    const float release = releaseParam->load();
+    VoiceParams vp;
+    vp.wave1 = (int) p ("wave");
+    vp.wave2 = (int) p ("wave2");
+    vp.oct2 = (int) p ("oct2") - 1;
+    vp.detune2 = p ("detune2");
+    vp.mix2 = p ("mix2");
+    vp.sub = p ("sub");
+    vp.cutoff = p ("cutoff");
+    vp.reso = 0.707f + std::pow (p ("reso"), 1.5f) * 9.0f;
+    vp.fenv = p ("fenv");
+    vp.attack = p ("attack");
+    vp.decay = p ("decay");
+    vp.sustain = p ("sustain");
+    vp.release = p ("release");
 
     for (int i = 0; i < synth.getNumVoices(); ++i)
         if (auto* v = dynamic_cast<MNVoice*> (synth.getVoice (i)))
-            v->setParams (wave, attack, release);
+            v->setParams (vp);
 
-    synth.renderNextBlock (buffer, midi, 0, buffer.getNumSamples());
+    synth.renderNextBlock (buffer, midi, 0, n);
 
-    filter.setCutoffFrequency (cutoffParam->load());
     juce::dsp::AudioBlock<float> block (buffer);
-    filter.process (juce::dsp::ProcessContextReplacing<float> (block));
+    juce::dsp::ProcessContextReplacing<float> ctx (block);
 
-    gainSmoothed.setTargetValue (volumeParam->load());
-    for (int i = 0; i < buffer.getNumSamples(); ++i)
+    if (buffer.getNumChannels() == 2)
+    {
+        const float ch = p ("chorus");
+        if (ch > 0.001f)
+        {
+            chorus.setMix (ch * 0.5f);
+            chorus.process (ctx);
+        }
+
+        const float rv = p ("reverb");
+        juce::Reverb::Parameters rp;
+        rp.roomSize = 0.78f;
+        rp.damping = 0.45f;
+        rp.width = 1.0f;
+        rp.wetLevel = rv * 0.45f;
+        rp.dryLevel = 1.0f - rv * 0.35f;
+        reverb.setParameters (rp);
+        if (rv > 0.001f)
+            reverb.process (ctx);
+    }
+
+    // volume com rampa + limitador de seguranca transparente (-0.3 dBFS)
+    gainSmoothed.setTargetValue (p ("volume"));
+    const float ceiling = juce::Decibels::decibelsToGain (-0.3f);
+    for (int i = 0; i < n; ++i)
     {
         const float g = gainSmoothed.getNextValue();
-        for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
-            buffer.setSample (ch, i, std::tanh (buffer.getSample (ch, i) * g)); // tanh evita clip duro
+        float peak = 0.0f;
+        for (int c = 0; c < buffer.getNumChannels(); ++c)
+            peak = juce::jmax (peak, std::abs (buffer.getSample (c, i) * g));
+        const float target = peak > ceiling ? ceiling / peak : 1.0f;
+        limEnv = target < limEnv ? target : target + (limEnv - target) * limRelease;
+        for (int c = 0; c < buffer.getNumChannels(); ++c)
+            buffer.setSample (c, i, buffer.getSample (c, i) * g * limEnv);
     }
 }
 
@@ -222,7 +349,9 @@ juce::AudioProcessorEditor* MeiaNoiteSynthProcessor::createEditor()
 
 void MeiaNoiteSynthProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
-    if (auto xml = params.copyState().createXml())
+    auto state = params.copyState();
+    state.setProperty ("preset", currentPreset, nullptr);
+    if (auto xml = state.createXml())
         copyXmlToBinary (*xml, destData);
 }
 
@@ -230,7 +359,11 @@ void MeiaNoiteSynthProcessor::setStateInformation (const void* data, int sizeInB
 {
     if (auto xml = getXmlFromBinary (data, sizeInBytes))
         if (xml->hasTagName (params.state.getType()))
-            params.replaceState (juce::ValueTree::fromXml (*xml));
+        {
+            auto tree = juce::ValueTree::fromXml (*xml);
+            currentPreset = (int) tree.getProperty ("preset", 0);
+            params.replaceState (tree);
+        }
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
